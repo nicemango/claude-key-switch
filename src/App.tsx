@@ -1,7 +1,37 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-shell";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
-interface ConfigProfile {
+interface TemplateConfig {
+  id: string;
+  name: string;
+  authToken: string;
+  baseUrl: string;
+  model: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface ProjectBinding {
+  id: string;
+  projectName: string;
+  projectPath: string;
+  templateId: string | null;
+  appliedAt?: number;
+}
+
+interface AppStore {
+  version: 2;
+  templates: TemplateConfig[];
+  globalBinding: {
+    templateId: string | null;
+    appliedAt?: number;
+  };
+  projectBindings: ProjectBinding[];
+}
+
+interface LegacyProfile {
   id: string;
   name: string;
   authToken: string;
@@ -9,11 +39,8 @@ interface ConfigProfile {
   model: string;
   isActive: boolean;
   createdAt: number;
-}
-
-interface ConnectionResult {
-  success: boolean;
-  message: string;
+  scope?: "global" | "project";
+  projectPath?: string;
 }
 
 // SVG Icons
@@ -111,71 +138,6 @@ const EditIcon = () => (
   </svg>
 );
 
-const ModelIcon = () => (
-  <svg
-    width="18"
-    height="18"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
-    <line x1="8" y1="21" x2="16" y2="21" />
-    <line x1="12" y1="17" x2="12" y2="21" />
-  </svg>
-);
-
-const LinkIcon = () => (
-  <svg
-    width="18"
-    height="18"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-  </svg>
-);
-
-const EyeIcon = () => (
-  <svg
-    width="16"
-    height="16"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-    <circle cx="12" cy="12" r="3" />
-  </svg>
-);
-
-const EyeOffIcon = () => (
-  <svg
-    width="16"
-    height="16"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
-    <line x1="1" y1="1" x2="23" y2="23" />
-  </svg>
-);
-
 const SettingsIcon = () => (
   <svg
     width="18"
@@ -192,24 +154,6 @@ const SettingsIcon = () => (
   </svg>
 );
 
-const WifiIcon = () => (
-  <svg
-    width="16"
-    height="16"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="M5 12.55a11 11 0 0 1 14.08 0" />
-    <path d="M1.42 9a16 16 0 0 1 21.16 0" />
-    <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
-    <line x1="12" y1="20" x2="12.01" y2="20" />
-  </svg>
-);
-
 // Mask token for display
 function maskToken(token: string): string {
   if (token.length <= 12) return "***";
@@ -217,37 +161,166 @@ function maskToken(token: string): string {
   return `sk-ant-***${suffix}`;
 }
 
+function getProjectName(projectPath: string): string {
+  const segments = projectPath.split(/[\\/]/).filter(Boolean);
+  return segments[segments.length - 1] || projectPath;
+}
+
+function nowId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeStore(raw: string): AppStore {
+  const defaultStore: AppStore = {
+    version: 2,
+    templates: [],
+    globalBinding: { templateId: null },
+    projectBindings: [],
+  };
+
+  if (!raw) return defaultStore;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return defaultStore;
+  }
+
+  if (Array.isArray(parsed)) {
+    const legacyProfiles = parsed as LegacyProfile[];
+    const templates: TemplateConfig[] = legacyProfiles.map((p) => ({
+      id: p.id || nowId("tpl"),
+      name: p.name || "未命名模板",
+      authToken: p.authToken || "",
+      baseUrl: p.baseUrl || "https://api.anthropic.com",
+      model: p.model || "",
+      createdAt: p.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    }));
+
+    const globalActive = legacyProfiles.find(
+      (p) => (p.scope || "global") === "global" && p.isActive,
+    );
+
+    const projectBindings: ProjectBinding[] = legacyProfiles
+      .filter((p) => (p.scope || "global") === "project" && !!p.projectPath)
+      .map((p) => ({
+        id: nowId("prj"),
+        projectName: getProjectName(p.projectPath as string),
+        projectPath: p.projectPath as string,
+        templateId: p.id || null,
+        appliedAt: p.isActive ? Date.now() : undefined,
+      }));
+
+    return {
+      version: 2,
+      templates,
+      globalBinding: {
+        templateId: globalActive?.id || null,
+        appliedAt: globalActive?.isActive ? Date.now() : undefined,
+      },
+      projectBindings,
+    };
+  }
+
+  if (typeof parsed === "object" && parsed !== null) {
+    const obj = parsed as Partial<AppStore>;
+    const templates = Array.isArray(obj.templates)
+      ? obj.templates.map((t) => ({
+          id: t.id || nowId("tpl"),
+          name: t.name || "未命名模板",
+          authToken: t.authToken || "",
+          baseUrl: t.baseUrl || "https://api.anthropic.com",
+          model: t.model || "",
+          createdAt: t.createdAt || Date.now(),
+          updatedAt: t.updatedAt || Date.now(),
+        }))
+      : [];
+
+    const projectBindings = Array.isArray(obj.projectBindings)
+      ? obj.projectBindings
+          .filter((b) => !!b.projectPath)
+          .map((b) => ({
+            id: b.id || nowId("prj"),
+            projectName: b.projectName || getProjectName(b.projectPath),
+            projectPath: b.projectPath,
+            templateId: b.templateId || null,
+            appliedAt: b.appliedAt,
+          }))
+      : [];
+
+    return {
+      version: 2,
+      templates,
+      globalBinding: {
+        templateId: obj.globalBinding?.templateId || null,
+        appliedAt: obj.globalBinding?.appliedAt,
+      },
+      projectBindings,
+    };
+  }
+
+  return defaultStore;
+}
+
 function App() {
-  const [profiles, setProfiles] = useState<ConfigProfile[]>([]);
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [editingProfile, setEditingProfile] = useState<ConfigProfile | null>(
+  const [templates, setTemplates] = useState<TemplateConfig[]>([]);
+  const [globalTemplateId, setGlobalTemplateId] = useState<string | null>(null);
+  const [globalAppliedAt, setGlobalAppliedAt] = useState<number | undefined>(
+    undefined,
+  );
+  const [projectBindings, setProjectBindings] = useState<ProjectBinding[]>([]);
+  const [activeTab, setActiveTab] = useState<"global" | "project">("global");
+  const [showTemplateModal, setShowTemplateModal] = useState(false);
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(
     null,
   );
   const [showSettings, setShowSettings] = useState(false);
-  const [formData, setFormData] = useState({
+  const [templateForm, setTemplateForm] = useState({
     name: "",
     authToken: "",
     baseUrl: "https://api.anthropic.com",
     model: "",
   });
   const [copied, setCopied] = useState<string | null>(null);
-  const [visibleTokens, setVisibleTokens] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
-  const [switching, setSwitching] = useState(false);
+  const [applying, setApplying] = useState(false);
   const [switchResult, setSwitchResult] = useState<{
     success: boolean;
     message: string;
   } | null>(null);
-  const [testingConnection, setTestingConnection] = useState(false);
-  const [connectionResult, setConnectionResult] = useState<ConnectionResult | null>(
-    null,
-  );
   const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [templateSearch, setTemplateSearch] = useState("");
+  const [showTemplateLibrary, setShowTemplateLibrary] = useState(false);
+  const [projectSearch, setProjectSearch] = useState("");
+  const [projectStatusFilter, setProjectStatusFilter] = useState<
+    "all" | "applied" | "unapplied"
+  >("all");
+  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  const [batchTemplateId, setBatchTemplateId] = useState("");
+  const [showDeleteTemplateModal, setShowDeleteTemplateModal] = useState(false);
+  const [pendingDeleteTemplateId, setPendingDeleteTemplateId] = useState<
+    string | null
+  >(null);
+  const [replacementTemplateId, setReplacementTemplateId] = useState("");
 
   useEffect(() => {
-    loadProfiles();
+    loadStore();
     loadAutostartStatus();
   }, []);
+
+  useEffect(() => {
+    setSelectedProjectIds((prev) =>
+      prev.filter((id) => projectBindings.some((binding) => binding.id === id)),
+    );
+  }, [projectBindings]);
+
+  useEffect(() => {
+    if (activeTab === "project") {
+      setShowTemplateLibrary(false);
+    }
+  }, [activeTab]);
 
   const loadAutostartStatus = async () => {
     try {
@@ -255,232 +328,6 @@ function App() {
       setAutostartEnabled(enabled);
     } catch (e) {
       console.log("Failed to get autostart status:", e);
-    }
-  };
-
-  const toggleTokenVisibility = (id: string) => {
-    const newVisible = new Set(visibleTokens);
-    if (newVisible.has(id)) {
-      newVisible.delete(id);
-    } else {
-      newVisible.add(id);
-    }
-    setVisibleTokens(newVisible);
-  };
-
-  const copyToken = (token: string, id: string) => {
-    navigator.clipboard.writeText(token);
-    setCopied(id);
-    setTimeout(() => setCopied(null), 2000);
-  };
-
-  const loadProfiles = async () => {
-    try {
-      const savedProfiles = await invoke<string>("load_profiles");
-      if (savedProfiles) {
-        const parsed = JSON.parse(savedProfiles);
-        // If no saved profiles, check if there's an existing config in settings.json
-        if (parsed.length === 0) {
-          const currentConfig = await invoke<{
-            exists: boolean;
-            config: { auth_token: string; base_url: string; model: string } | null;
-          }>("get_current_config");
-
-          if (currentConfig.exists && currentConfig.config) {
-            const newProfile: ConfigProfile = {
-              id: Date.now().toString(),
-              name: "当前配置",
-              authToken: currentConfig.config.auth_token,
-              baseUrl: currentConfig.config.base_url || "https://api.anthropic.com",
-              model: currentConfig.config.model,
-              isActive: true,
-              createdAt: Date.now(),
-            };
-            setProfiles([newProfile]);
-            await saveProfiles([newProfile]);
-            return;
-          }
-        }
-        setProfiles(parsed);
-      } else {
-        // No saved profiles, check if there's an existing config
-        const currentConfig = await invoke<{
-          exists: boolean;
-          config: { auth_token: string; base_url: string; model: string } | null;
-        }>("get_current_config");
-
-        if (currentConfig.exists && currentConfig.config) {
-          const newProfile: ConfigProfile = {
-            id: Date.now().toString(),
-            name: "当前配置",
-            authToken: currentConfig.config.auth_token,
-            baseUrl: currentConfig.config.base_url || "https://api.anthropic.com",
-            model: currentConfig.config.model,
-            isActive: true,
-            createdAt: Date.now(),
-          };
-          setProfiles([newProfile]);
-          await saveProfiles([newProfile]);
-        }
-      }
-    } catch (e) {
-      console.log("No saved profiles or error:", e);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const saveProfiles = async (newProfiles: ConfigProfile[]) => {
-    try {
-      await invoke("save_profiles", { profiles: JSON.stringify(newProfiles) });
-    } catch (e) {
-      console.error("Failed to save profiles:", e);
-    }
-  };
-
-  const handleAddProfile = async () => {
-    if (
-      !formData.name ||
-      !formData.authToken ||
-      !formData.model ||
-      !formData.baseUrl
-    )
-      return;
-
-    const newProfile: ConfigProfile = {
-      id: Date.now().toString(),
-      name: formData.name,
-      authToken: formData.authToken,
-      baseUrl: formData.baseUrl,
-      model: formData.model,
-      isActive: profiles.length === 0,
-      createdAt: Date.now(),
-    };
-
-    const newProfiles = [...profiles, newProfile];
-    setProfiles(newProfiles);
-    await saveProfiles(newProfiles);
-    resetForm();
-    setShowAddModal(false);
-  };
-
-  const handleEditProfile = async () => {
-    if (
-      !editingProfile ||
-      !formData.name ||
-      !formData.authToken ||
-      !formData.model ||
-      !formData.baseUrl
-    )
-      return;
-
-    const newProfiles = profiles.map((p) =>
-      p.id === editingProfile.id
-        ? {
-            ...p,
-            name: formData.name,
-            authToken: formData.authToken,
-            baseUrl: formData.baseUrl,
-            model: formData.model,
-          }
-        : p,
-    );
-
-    setProfiles(newProfiles);
-    await saveProfiles(newProfiles);
-    resetForm();
-    setEditingProfile(null);
-  };
-
-  const handleDeleteProfile = async (id: string) => {
-    const newProfiles = profiles.filter((p) => p.id !== id);
-    const activeProfile = profiles.find((p) => p.id === id);
-    if (activeProfile?.isActive && newProfiles.length > 0) {
-      newProfiles[0].isActive = true;
-    }
-    setProfiles(newProfiles);
-    await saveProfiles(newProfiles);
-  };
-
-  const handleSetActive = async (profile: ConfigProfile) => {
-    setSwitching(true);
-    setSwitchResult(null);
-
-    try {
-      await invoke("apply_config", {
-        authToken: profile.authToken,
-        baseUrl: profile.baseUrl,
-        model: profile.model,
-      });
-
-      const newProfiles = profiles.map((p) => ({
-        ...p,
-        isActive: p.id === profile.id,
-      }));
-      setProfiles(newProfiles);
-      await saveProfiles(newProfiles);
-
-      setSwitchResult({ success: true, message: "配置已切换成功！" });
-    } catch (e) {
-      setSwitchResult({ success: false, message: `切换失败: ${e}` });
-    } finally {
-      setSwitching(false);
-      setTimeout(() => setSwitchResult(null), 3000);
-    }
-  };
-
-  const handleCopyConfig = (profile: ConfigProfile, id: string) => {
-    const configText = JSON.stringify(
-      {
-        ANTHROPIC_AUTH_TOKEN: profile.authToken,
-        ANTHROPIC_BASE_URL: profile.baseUrl,
-        ANTHROPIC_MODEL: profile.model,
-      },
-      null,
-      2,
-    );
-    navigator.clipboard.writeText(configText);
-    setCopied(id);
-    setTimeout(() => setCopied(null), 2000);
-  };
-
-  const openEditModal = (profile: ConfigProfile) => {
-    setEditingProfile(profile);
-    setFormData({
-      name: profile.name,
-      authToken: profile.authToken,
-      baseUrl: profile.baseUrl,
-      model: profile.model,
-    });
-  };
-
-  const resetForm = () => {
-    setFormData({
-      name: "",
-      authToken: "",
-      baseUrl: "https://api.anthropic.com",
-      model: "",
-    });
-    setConnectionResult(null);
-  };
-
-  const testConnection = async () => {
-    if (!formData.authToken || !formData.baseUrl || !formData.model) return;
-
-    setTestingConnection(true);
-    setConnectionResult(null);
-
-    try {
-      const result = await invoke<ConnectionResult>("test_connection", {
-        authToken: formData.authToken,
-        baseUrl: formData.baseUrl,
-        model: formData.model,
-      });
-      setConnectionResult(result);
-    } catch (e) {
-      setConnectionResult({ success: false, message: `测试失败: ${e}` });
-    } finally {
-      setTestingConnection(false);
     }
   };
 
@@ -494,7 +341,606 @@ function App() {
     }
   };
 
-  const activeProfile = profiles.find((p) => p.isActive);
+  const copyToken = (token: string, id: string) => {
+    navigator.clipboard.writeText(token);
+    setCopied(id);
+    setTimeout(() => setCopied(null), 2000);
+  };
+
+  const pickProjectDirectory = async () => {
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      title: "选择项目目录",
+    });
+    return (selected as string | null) || null;
+  };
+
+  const persistStore = async (
+    nextTemplates: TemplateConfig[],
+    nextGlobalTemplateId: string | null,
+    nextGlobalAppliedAt: number | undefined,
+    nextProjectBindings: ProjectBinding[],
+  ) => {
+    const payload: AppStore = {
+      version: 2,
+      templates: nextTemplates,
+      globalBinding: {
+        templateId: nextGlobalTemplateId,
+        appliedAt: nextGlobalAppliedAt,
+      },
+      projectBindings: nextProjectBindings,
+    };
+    await invoke("save_profiles", { profiles: JSON.stringify(payload) });
+  };
+
+  const loadStore = async () => {
+    try {
+      const savedProfiles = await invoke<string>("load_profiles");
+      const store = normalizeStore(savedProfiles);
+
+      if (store.templates.length === 0) {
+        const currentConfig = await invoke<{
+          exists: boolean;
+          config: {
+            auth_token: string;
+            base_url: string;
+            model: string;
+          } | null;
+        }>("get_current_config");
+
+        if (currentConfig.exists && currentConfig.config) {
+          const initialTemplate: TemplateConfig = {
+            id: nowId("tpl"),
+            name: "当前配置",
+            authToken: currentConfig.config.auth_token,
+            baseUrl:
+              currentConfig.config.base_url || "https://api.anthropic.com",
+            model: currentConfig.config.model,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          const nextTemplates = [initialTemplate];
+          const nextGlobalTemplateId = initialTemplate.id;
+          const nextGlobalAppliedAt = Date.now();
+          const nextProjectBindings: ProjectBinding[] = [];
+          setTemplates(nextTemplates);
+          setGlobalTemplateId(nextGlobalTemplateId);
+          setGlobalAppliedAt(nextGlobalAppliedAt);
+          setProjectBindings(nextProjectBindings);
+          await persistStore(
+            nextTemplates,
+            nextGlobalTemplateId,
+            nextGlobalAppliedAt,
+            nextProjectBindings,
+          );
+          return;
+        }
+      }
+
+      setTemplates(store.templates);
+      setGlobalTemplateId(store.globalBinding.templateId);
+      setGlobalAppliedAt(store.globalBinding.appliedAt);
+      setProjectBindings(store.projectBindings);
+
+      if (savedProfiles && !savedProfiles.includes('"version":2')) {
+        await persistStore(
+          store.templates,
+          store.globalBinding.templateId,
+          store.globalBinding.appliedAt,
+          store.projectBindings,
+        );
+      }
+    } catch (e) {
+      try {
+        const currentConfig = await invoke<{
+          exists: boolean;
+          config: {
+            auth_token: string;
+            base_url: string;
+            model: string;
+          } | null;
+        }>("get_current_config");
+
+        if (currentConfig.exists && currentConfig.config) {
+          const initialTemplate: TemplateConfig = {
+            id: nowId("tpl"),
+            name: "当前配置",
+            authToken: currentConfig.config.auth_token,
+            baseUrl:
+              currentConfig.config.base_url || "https://api.anthropic.com",
+            model: currentConfig.config.model,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          const nextTemplates = [initialTemplate];
+          const nextGlobalTemplateId = initialTemplate.id;
+          const nextGlobalAppliedAt = Date.now();
+          setTemplates(nextTemplates);
+          setGlobalTemplateId(nextGlobalTemplateId);
+          setGlobalAppliedAt(nextGlobalAppliedAt);
+          setProjectBindings([]);
+          await persistStore(
+            nextTemplates,
+            nextGlobalTemplateId,
+            nextGlobalAppliedAt,
+            [],
+          );
+        }
+      } catch (innerError) {
+        console.log("Load config failed:", innerError);
+      }
+      console.log("No saved profiles or error:", e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const resetTemplateForm = () => {
+    setTemplateForm({
+      name: "",
+      authToken: "",
+      baseUrl: "https://api.anthropic.com",
+      model: "",
+    });
+  };
+
+  const openCreateTemplate = () => {
+    setEditingTemplateId(null);
+    resetTemplateForm();
+    setShowTemplateModal(true);
+  };
+
+  const openEditTemplate = (template: TemplateConfig) => {
+    setEditingTemplateId(template.id);
+    setTemplateForm({
+      name: template.name,
+      authToken: template.authToken,
+      baseUrl: template.baseUrl,
+      model: template.model,
+    });
+    setShowTemplateModal(true);
+  };
+
+  const saveTemplate = async () => {
+    if (
+      !templateForm.name ||
+      !templateForm.authToken ||
+      !templateForm.baseUrl ||
+      !templateForm.model
+    ) {
+      return;
+    }
+
+    let nextTemplates: TemplateConfig[];
+    if (editingTemplateId) {
+      nextTemplates = templates.map((t) =>
+        t.id === editingTemplateId
+          ? {
+              ...t,
+              name: templateForm.name,
+              authToken: templateForm.authToken,
+              baseUrl: templateForm.baseUrl,
+              model: templateForm.model,
+              updatedAt: Date.now(),
+            }
+          : t,
+      );
+    } else {
+      nextTemplates = [
+        ...templates,
+        {
+          id: nowId("tpl"),
+          name: templateForm.name,
+          authToken: templateForm.authToken,
+          baseUrl: templateForm.baseUrl,
+          model: templateForm.model,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ];
+    }
+
+    setTemplates(nextTemplates);
+    await persistStore(
+      nextTemplates,
+      globalTemplateId,
+      globalAppliedAt,
+      projectBindings,
+    );
+    setShowTemplateModal(false);
+    setEditingTemplateId(null);
+    resetTemplateForm();
+    setSwitchResult({ success: true, message: "模板已保存，尚未应用到目标" });
+    setTimeout(() => setSwitchResult(null), 3000);
+  };
+
+  const deleteTemplate = async (templateId: string) => {
+    const nextTemplates = templates.filter((t) => t.id !== templateId);
+    setTemplates(nextTemplates);
+    await persistStore(
+      nextTemplates,
+      globalTemplateId,
+      globalAppliedAt,
+      projectBindings,
+    );
+  };
+
+  const getTemplateUsage = (templateId: string) => ({
+    globalUsed: globalTemplateId === templateId,
+    projectUsedCount: projectBindings.filter((b) => b.templateId === templateId)
+      .length,
+  });
+
+  const closeDeleteTemplateModal = () => {
+    setShowDeleteTemplateModal(false);
+    setPendingDeleteTemplateId(null);
+    setReplacementTemplateId("");
+  };
+
+  const requestDeleteTemplate = async (templateId: string) => {
+    const usage = getTemplateUsage(templateId);
+    if (!usage.globalUsed && usage.projectUsedCount === 0) {
+      await deleteTemplate(templateId);
+      return;
+    }
+    const replacementCandidates = templates.filter((t) => t.id !== templateId);
+    setPendingDeleteTemplateId(templateId);
+    setReplacementTemplateId(replacementCandidates[0]?.id || "");
+    setShowDeleteTemplateModal(true);
+  };
+
+  const replaceAndDeleteTemplate = async () => {
+    if (!pendingDeleteTemplateId || !replacementTemplateId) return;
+    const targetExists = templates.some((t) => t.id === replacementTemplateId);
+    if (!targetExists || replacementTemplateId === pendingDeleteTemplateId) return;
+
+    const nextTemplates = templates.filter((t) => t.id !== pendingDeleteTemplateId);
+    const nextGlobalTemplateId =
+      globalTemplateId === pendingDeleteTemplateId
+        ? replacementTemplateId
+        : globalTemplateId;
+    const nextProjectBindings = projectBindings.map((b) =>
+      b.templateId === pendingDeleteTemplateId
+        ? { ...b, templateId: replacementTemplateId }
+        : b,
+    );
+
+    setTemplates(nextTemplates);
+    setGlobalTemplateId(nextGlobalTemplateId);
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      nextTemplates,
+      nextGlobalTemplateId,
+      globalAppliedAt,
+      nextProjectBindings,
+    );
+    closeDeleteTemplateModal();
+    setSwitchResult({ success: true, message: "模板已替换引用并删除" });
+    setTimeout(() => setSwitchResult(null), 3000);
+  };
+
+  const unbindAndDeleteTemplate = async () => {
+    if (!pendingDeleteTemplateId) return;
+    const nextTemplates = templates.filter((t) => t.id !== pendingDeleteTemplateId);
+    const nextGlobalTemplateId =
+      globalTemplateId === pendingDeleteTemplateId ? null : globalTemplateId;
+    const nextGlobalAppliedAt =
+      globalTemplateId === pendingDeleteTemplateId
+        ? undefined
+        : globalAppliedAt;
+    const nextProjectBindings = projectBindings.map((b) =>
+      b.templateId === pendingDeleteTemplateId ? { ...b, templateId: null } : b,
+    );
+
+    setTemplates(nextTemplates);
+    setGlobalTemplateId(nextGlobalTemplateId);
+    setGlobalAppliedAt(nextGlobalAppliedAt);
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      nextTemplates,
+      nextGlobalTemplateId,
+      nextGlobalAppliedAt,
+      nextProjectBindings,
+    );
+    closeDeleteTemplateModal();
+    setSwitchResult({ success: true, message: "模板已解除绑定并删除" });
+    setTimeout(() => setSwitchResult(null), 3000);
+  };
+
+  const updateGlobalTemplate = async (templateId: string | null) => {
+    setGlobalTemplateId(templateId);
+    await persistStore(templates, templateId, globalAppliedAt, projectBindings);
+  };
+
+  const applyGlobalTemplate = async () => {
+    if (!globalTemplateId) return;
+    const template = templates.find((t) => t.id === globalTemplateId);
+    if (!template) return;
+
+    setApplying(true);
+    try {
+      await invoke("apply_config", {
+        authToken: template.authToken,
+        baseUrl: template.baseUrl,
+        model: template.model,
+        scope: "global",
+        projectPath: null,
+      });
+      const appliedAt = Date.now();
+      setGlobalAppliedAt(appliedAt);
+      await persistStore(
+        templates,
+        globalTemplateId,
+        appliedAt,
+        projectBindings,
+      );
+      setSwitchResult({ success: true, message: "已应用到全局配置" });
+    } catch (e) {
+      setSwitchResult({ success: false, message: `应用全局配置失败: ${e}` });
+    } finally {
+      setApplying(false);
+      setTimeout(() => setSwitchResult(null), 3000);
+    }
+  };
+
+  const clearGlobalBinding = async () => {
+    setGlobalTemplateId(null);
+    setGlobalAppliedAt(undefined);
+    await persistStore(templates, null, undefined, projectBindings);
+    setSwitchResult({ success: true, message: "已清空全局绑定" });
+    setTimeout(() => setSwitchResult(null), 3000);
+  };
+
+  const addProjectBinding = async () => {
+    const selected = await pickProjectDirectory();
+    if (!selected) return;
+    const exists = projectBindings.some((p) => p.projectPath === selected);
+    if (exists) {
+      setSwitchResult({ success: false, message: "该项目目录已存在" });
+      setTimeout(() => setSwitchResult(null), 3000);
+      return;
+    }
+    const nextProjectBindings = [
+      ...projectBindings,
+      {
+        id: nowId("prj"),
+        projectName: getProjectName(selected),
+        projectPath: selected,
+        templateId: null,
+      },
+    ];
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      templates,
+      globalTemplateId,
+      globalAppliedAt,
+      nextProjectBindings,
+    );
+  };
+
+  const updateProjectBindingTemplate = async (
+    bindingId: string,
+    templateId: string | null,
+  ) => {
+    const nextProjectBindings = projectBindings.map((b) =>
+      b.id === bindingId ? { ...b, templateId } : b,
+    );
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      templates,
+      globalTemplateId,
+      globalAppliedAt,
+      nextProjectBindings,
+    );
+  };
+
+  const applyProjectBinding = async (bindingId: string) => {
+    const binding = projectBindings.find((b) => b.id === bindingId);
+    if (!binding || !binding.templateId) return;
+    const template = templates.find((t) => t.id === binding.templateId);
+    if (!template) return;
+
+    setApplying(true);
+    try {
+      await invoke("apply_config", {
+        authToken: template.authToken,
+        baseUrl: template.baseUrl,
+        model: template.model,
+        scope: "project",
+        projectPath: binding.projectPath,
+      });
+      const nextProjectBindings = projectBindings.map((b) =>
+        b.id === bindingId ? { ...b, appliedAt: Date.now() } : b,
+      );
+      setProjectBindings(nextProjectBindings);
+      await persistStore(
+        templates,
+        globalTemplateId,
+        globalAppliedAt,
+        nextProjectBindings,
+      );
+      setSwitchResult({
+        success: true,
+        message: `已应用到项目 ${binding.projectName}`,
+      });
+    } catch (e) {
+      setSwitchResult({
+        success: false,
+        message: `应用项目配置失败: ${e}`,
+      });
+    } finally {
+      setApplying(false);
+      setTimeout(() => setSwitchResult(null), 3000);
+    }
+  };
+
+  const removeProjectBinding = async (bindingId: string) => {
+    const nextProjectBindings = projectBindings.filter(
+      (b) => b.id !== bindingId,
+    );
+    setSelectedProjectIds((prev) => prev.filter((id) => id !== bindingId));
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      templates,
+      globalTemplateId,
+      globalAppliedAt,
+      nextProjectBindings,
+    );
+  };
+
+  const resetProjectPath = async (bindingId: string) => {
+    const selected = await pickProjectDirectory();
+    if (!selected) return;
+    const duplicate = projectBindings.some(
+      (b) => b.projectPath === selected && b.id !== bindingId,
+    );
+    if (duplicate) {
+      setSwitchResult({ success: false, message: "该项目目录已存在" });
+      setTimeout(() => setSwitchResult(null), 3000);
+      return;
+    }
+    const nextProjectBindings = projectBindings.map((b) =>
+      b.id === bindingId
+        ? {
+            ...b,
+            projectPath: selected,
+            projectName: getProjectName(selected),
+          }
+        : b,
+    );
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      templates,
+      globalTemplateId,
+      globalAppliedAt,
+      nextProjectBindings,
+    );
+  };
+
+  const getTemplateById = (templateId: string | null) =>
+    templates.find((t) => t.id === templateId);
+
+  const globalTemplate = getTemplateById(globalTemplateId);
+  const pendingDeleteTemplate = getTemplateById(pendingDeleteTemplateId);
+  const replacementCandidates = templates.filter(
+    (t) => t.id !== pendingDeleteTemplateId,
+  );
+  const filteredTemplates = [...templates]
+    .filter((t) => {
+      const keyword = templateSearch.trim().toLowerCase();
+      if (!keyword) return true;
+      return (
+        t.name.toLowerCase().includes(keyword) ||
+        t.model.toLowerCase().includes(keyword) ||
+        t.baseUrl.toLowerCase().includes(keyword)
+      );
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const filteredProjectBindings = [...projectBindings]
+    .filter((b) => {
+      const keyword = projectSearch.trim().toLowerCase();
+      const hitKeyword =
+        b.projectName.toLowerCase().includes(keyword) ||
+        b.projectPath.toLowerCase().includes(keyword);
+      if (!hitKeyword) return false;
+
+      if (projectStatusFilter === "applied") {
+        return !!b.appliedAt;
+      }
+      if (projectStatusFilter === "unapplied") {
+        return !b.appliedAt;
+      }
+      return true;
+    })
+    .sort((a, b) => a.projectName.localeCompare(b.projectName, "zh-Hans-CN"));
+  const filteredProjectIds = filteredProjectBindings.map((b) => b.id);
+  const selectedProjectSet = new Set(selectedProjectIds);
+  const allFilteredSelected =
+    filteredProjectIds.length > 0 &&
+    filteredProjectIds.every((id) => selectedProjectSet.has(id));
+
+  const toggleProjectSelection = (bindingId: string) => {
+    setSelectedProjectIds((prev) =>
+      prev.includes(bindingId)
+        ? prev.filter((id) => id !== bindingId)
+        : [...prev, bindingId],
+    );
+  };
+
+  const toggleSelectAllFilteredProjects = () => {
+    if (allFilteredSelected) {
+      setSelectedProjectIds((prev) =>
+        prev.filter((id) => !filteredProjectIds.includes(id)),
+      );
+      return;
+    }
+    setSelectedProjectIds((prev) => Array.from(new Set([...prev, ...filteredProjectIds])));
+  };
+
+  const clearProjectSelection = () => {
+    setSelectedProjectIds([]);
+  };
+
+  const batchApplyTemplateToSelectedProjects = async () => {
+    if (!batchTemplateId || selectedProjectIds.length === 0) return;
+    const template = templates.find((t) => t.id === batchTemplateId);
+    if (!template) return;
+
+    setApplying(true);
+    let successCount = 0;
+    const failedProjects: string[] = [];
+    const selectedSet = new Set(selectedProjectIds);
+    let nextProjectBindings = [...projectBindings];
+
+    for (const binding of projectBindings) {
+      if (!selectedSet.has(binding.id)) continue;
+
+      try {
+        await invoke("apply_config", {
+          authToken: template.authToken,
+          baseUrl: template.baseUrl,
+          model: template.model,
+          scope: "project",
+          projectPath: binding.projectPath,
+        });
+        nextProjectBindings = nextProjectBindings.map((b) =>
+          b.id === binding.id
+            ? {
+                ...b,
+                templateId: batchTemplateId,
+                appliedAt: Date.now(),
+              }
+            : b,
+        );
+        successCount += 1;
+      } catch {
+        failedProjects.push(binding.projectName);
+      }
+    }
+
+    setProjectBindings(nextProjectBindings);
+    await persistStore(
+      templates,
+      globalTemplateId,
+      globalAppliedAt,
+      nextProjectBindings,
+    );
+
+    if (failedProjects.length === 0) {
+      setSwitchResult({
+        success: true,
+        message: `已批量应用到 ${successCount} 个项目`,
+      });
+    } else {
+      setSwitchResult({
+        success: false,
+        message: `成功 ${successCount} 个，失败 ${failedProjects.length} 个`,
+      });
+    }
+    setApplying(false);
+    setTimeout(() => setSwitchResult(null), 3000);
+  };
 
   if (loading) {
     return (
@@ -505,35 +951,61 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen bg-bg-primary relative overflow-hidden">
-      <div className="glow-blur top-[-200px] left-[-100px] animate-float" />
-      <div
-        className="glow-blur bottom-[-200px] right-[-100px] animate-float"
-        style={{ animationDelay: "3s" }}
-      />
-
-      <div className="relative z-10 max-w-2xl mx-auto px-6 py-8">
-        <header className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-br from-accent to-purple-500 mb-4 shadow-glow">
-            <KeyIcon />
+    <div className="min-h-screen bg-bg-primary">
+      <div className="max-w-5xl mx-auto px-6 py-6">
+        <header className="mb-4 bg-bg-card rounded-2xl border border-border p-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-accent/20 text-accent">
+                <KeyIcon />
+              </div>
+              <div>
+                <h1 className="text-xl font-semibold leading-tight">
+                  claude-<span className="gradient-text">key-switch</span>
+                </h1>
+                <p className="text-gray-400 text-sm">
+                  先选模板，再应用到全局或项目
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => setShowSettings(true)}
+              className="flex items-center gap-2 px-3 py-2 bg-bg-secondary border border-border rounded-lg text-sm hover:border-gray-500 transition-colors"
+            >
+              <SettingsIcon />
+              设置
+            </button>
           </div>
-          <h1 className="text-3xl font-bold mb-2">
-            claude-<span className="gradient-text">key-switch</span>
-          </h1>
-          <p className="text-gray-400 text-sm">
-            快速切换 Claude 配置，适配不同 API 端点
-          </p>
         </header>
 
-        {/* Toolbar */}
-        <div className="flex justify-end gap-2 mb-4">
-          <button
-            onClick={() => setShowSettings(true)}
-            className="flex items-center gap-2 px-3 py-2 bg-bg-card border border-border rounded-lg text-sm hover:border-gray-500 transition-colors"
-          >
-            <SettingsIcon />
-            设置
-          </button>
+        <div className="bg-bg-card rounded-2xl border border-border p-3 mb-4">
+          <div className="flex justify-between items-center gap-2">
+            <div className="inline-flex rounded-xl border border-border overflow-hidden">
+            <button
+              onClick={() => setActiveTab("global")}
+              className={`px-4 py-2 text-sm transition-colors ${
+                activeTab === "global"
+                  ? "bg-accent text-white"
+                  : "bg-bg-secondary text-gray-400 hover:text-white"
+              }`}
+            >
+              全局配置
+            </button>
+            <button
+              onClick={() => setActiveTab("project")}
+              className={`px-4 py-2 text-sm transition-colors ${
+                activeTab === "project"
+                  ? "bg-accent text-white"
+                  : "bg-bg-secondary text-gray-400 hover:text-white"
+              }`}
+            >
+              项目配置
+            </button>
+          </div>
+          <p className="text-xs text-gray-500">
+            项目配置优先于全局配置
+          </p>
+          </div>
         </div>
 
         {switchResult && (
@@ -548,81 +1020,289 @@ function App() {
           </div>
         )}
 
-        {activeProfile && (
+        {activeTab === "global" ? (
           <section className="mb-6">
             <h2 className="text-sm font-medium text-gray-500 uppercase tracking-wider mb-3">
-              当前使用
+              全局配置目标
             </h2>
-            <div className="bg-gradient-to-br from-bg-card to-bg-secondary rounded-2xl p-5 border border-accent/30 card-hover relative overflow-hidden shadow-glow">
-              <div className="absolute top-0 right-0 w-24 h-24 bg-accent/10 rounded-full blur-3xl" />
-              <div className="relative">
-                <div className="flex items-center gap-3 mb-4">
-                  <div className="w-10 h-10 rounded-xl bg-accent/20 flex items-center justify-center active-indicator">
-                    <CheckIcon />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-semibold text-white">
-                      {activeProfile.name}
-                    </h3>
-                    <p className="text-gray-400 text-sm">
-                      {activeProfile.model}
+            <div className="bg-bg-card rounded-2xl p-5 border border-border">
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm text-gray-400 mb-2">
+                    选择模板
+                  </label>
+                  <select
+                    value={globalTemplateId || ""}
+                    onChange={(e) =>
+                      updateGlobalTemplate(e.target.value || null)
+                    }
+                    className="input-field w-full"
+                  >
+                    <option value="">未绑定模板</option>
+                    {templates.map((template) => (
+                      <option key={template.id} value={template.id}>
+                        {template.name} · {template.model}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {globalTemplate && (
+                  <div className="p-3 rounded-xl bg-bg-primary border border-border text-sm">
+                    <p className="text-white">{globalTemplate.name}</p>
+                    <p className="text-gray-400 mt-1">{globalTemplate.model}</p>
+                    <p className="text-gray-500 mt-1">
+                      {globalTemplate.baseUrl}
                     </p>
                   </div>
-                </div>
-                <div className="space-y-2 text-sm">
-                  <div className="flex items-center gap-2 text-gray-400">
-                    <LinkIcon />
-                    <span className="truncate">{activeProfile.baseUrl}</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-gray-500">
-                    <KeyIcon />
-                    <span className="font-mono text-xs">
-                      {maskToken(activeProfile.authToken)}
-                    </span>
-                  </div>
-                </div>
-                <div className="mt-4 flex gap-2">
+                )}
+                <div className="flex gap-2">
                   <button
-                    onClick={() =>
-                      handleCopyConfig(activeProfile, activeProfile.id)
-                    }
-                    className="flex items-center gap-2 px-3 py-2 bg-bg-primary rounded-lg border border-border hover:border-accent transition-colors text-sm"
+                    onClick={applyGlobalTemplate}
+                    disabled={!globalTemplateId || applying}
+                    className="px-4 py-2.5 bg-accent hover:bg-accent-hover rounded-xl text-white text-sm font-medium disabled:opacity-50"
                   >
-                    {copied === activeProfile.id ? (
-                      <CheckIcon />
-                    ) : (
-                      <CopyIcon />
-                    )}
-                    {copied === activeProfile.id ? "已复制" : "复制配置"}
+                    应用到全局
                   </button>
                   <button
-                    onClick={() => toggleTokenVisibility(activeProfile.id)}
-                    className="flex items-center gap-2 px-3 py-2 bg-bg-primary rounded-lg border border-border hover:border-accent transition-colors text-sm"
+                    onClick={clearGlobalBinding}
+                    className="px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-sm hover:bg-bg-primary transition-colors"
                   >
-                    {visibleTokens.has(activeProfile.id) ? (
-                      <EyeOffIcon />
-                    ) : (
-                      <EyeIcon />
-                    )}
-                    {visibleTokens.has(activeProfile.id) ? "隐藏" : "显示"}
+                    清空绑定
                   </button>
-                  {visibleTokens.has(activeProfile.id) && (
-                    <button
-                      onClick={() =>
-                        copyToken(activeProfile.authToken, "active-token")
+                  <button
+                    onClick={async () => {
+                      try {
+                        const configDir = await invoke<string | null>(
+                          "get_claude_config_dir",
+                        );
+                        if (configDir) {
+                          await open(configDir);
+                        }
+                      } catch (e) {
+                        console.error("Failed to open config dir:", e);
                       }
-                      className="flex items-center gap-2 px-3 py-2 bg-bg-primary rounded-lg border border-border hover:border-accent transition-colors text-sm"
-                    >
-                      {copied === "active-token" ? (
-                        <CheckIcon />
-                      ) : (
-                        <CopyIcon />
-                      )}
-                      {copied === "active-token" ? "已复制" : "复制"}
-                    </button>
-                  )}
+                    }}
+                    className="px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-sm hover:bg-bg-primary transition-colors"
+                  >
+                    打开全局目录
+                  </button>
                 </div>
+                <p className="text-xs text-gray-500">
+                  最近应用时间：
+                  {globalAppliedAt
+                    ? new Date(globalAppliedAt).toLocaleString()
+                    : "尚未应用"}
+                </p>
               </div>
+            </div>
+          </section>
+        ) : (
+          <section className="mb-6">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-medium text-gray-500 uppercase tracking-wider">
+                项目配置目标 ({filteredProjectBindings.length}/{projectBindings.length})
+              </h2>
+              <button
+                onClick={addProjectBinding}
+                className="flex items-center gap-2 px-3 py-2 bg-accent hover:bg-accent-hover rounded-lg text-white text-sm font-medium transition-all btn-primary"
+              >
+                <PlusIcon />
+                添加项目目录
+              </button>
+            </div>
+            {projectBindings.length > 0 && (
+              <div className="mb-3 space-y-3">
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-lg border border-border overflow-hidden">
+                    <button
+                      onClick={() => setProjectStatusFilter("all")}
+                      className={`px-3 py-2 text-xs transition-colors ${
+                        projectStatusFilter === "all"
+                          ? "bg-accent text-white"
+                          : "bg-bg-card text-gray-400 hover:text-white"
+                      }`}
+                    >
+                      全部
+                    </button>
+                    <button
+                      onClick={() => setProjectStatusFilter("applied")}
+                      className={`px-3 py-2 text-xs transition-colors ${
+                        projectStatusFilter === "applied"
+                          ? "bg-accent text-white"
+                          : "bg-bg-card text-gray-400 hover:text-white"
+                      }`}
+                    >
+                      已应用
+                    </button>
+                    <button
+                      onClick={() => setProjectStatusFilter("unapplied")}
+                      className={`px-3 py-2 text-xs transition-colors ${
+                        projectStatusFilter === "unapplied"
+                          ? "bg-accent text-white"
+                          : "bg-bg-card text-gray-400 hover:text-white"
+                      }`}
+                    >
+                      未应用
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={projectSearch}
+                    onChange={(e) => setProjectSearch(e.target.value)}
+                    placeholder="搜索项目名或目录"
+                    className="input-field w-56"
+                  />
+                </div>
+
+                {selectedProjectIds.length > 0 && (
+                  <div className="p-3 rounded-xl border border-accent/40 bg-accent/5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs text-gray-400">
+                        已选 {selectedProjectIds.length} 项
+                      </span>
+                      <button
+                        onClick={toggleSelectAllFilteredProjects}
+                        disabled={filteredProjectIds.length === 0}
+                        className="px-3 py-2 bg-bg-secondary border border-border rounded-lg text-xs hover:bg-bg-primary transition-colors disabled:opacity-50"
+                      >
+                        {allFilteredSelected
+                          ? "取消全选当前筛选"
+                          : "全选当前筛选"}
+                      </button>
+                      <button
+                        onClick={clearProjectSelection}
+                        disabled={selectedProjectIds.length === 0}
+                        className="px-3 py-2 bg-bg-secondary border border-border rounded-lg text-xs hover:bg-bg-primary transition-colors disabled:opacity-50"
+                      >
+                        清空选择
+                      </button>
+                      <select
+                        value={batchTemplateId}
+                        onChange={(e) => setBatchTemplateId(e.target.value)}
+                        className="input-field min-w-[220px]"
+                      >
+                        <option value="">选择批量应用模板</option>
+                        {templates.map((template) => (
+                          <option key={template.id} value={template.id}>
+                            {template.name} · {template.model}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        onClick={batchApplyTemplateToSelectedProjects}
+                        disabled={
+                          !batchTemplateId ||
+                          selectedProjectIds.length === 0 ||
+                          applying
+                        }
+                        className="px-4 py-2 bg-accent hover:bg-accent-hover rounded-lg text-white text-xs font-medium transition-all disabled:opacity-50"
+                      >
+                        批量应用模板
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="space-y-3">
+              {projectBindings.length === 0 ? (
+                <div className="bg-bg-card rounded-xl p-6 border border-border text-center text-gray-400 text-sm">
+                  还没有项目绑定，点击“添加项目目录”开始
+                </div>
+              ) : filteredProjectBindings.length === 0 ? (
+                <div className="bg-bg-card rounded-xl p-6 border border-border text-center text-gray-400 text-sm">
+                  未找到匹配的项目绑定
+                </div>
+              ) : (
+                filteredProjectBindings.map((binding) => {
+                  const bindingTemplate = getTemplateById(binding.templateId);
+                  return (
+                    <div
+                      key={binding.id}
+                      className="bg-bg-card rounded-xl p-4 border border-border"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedProjectSet.has(binding.id)}
+                            onChange={() => toggleProjectSelection(binding.id)}
+                            className="mt-1"
+                          />
+                          <div>
+                            <h3 className="text-white font-medium">
+                              {binding.projectName}
+                            </h3>
+                            <p className="text-gray-500 text-xs mt-1 break-all">
+                              {binding.projectPath}
+                            </p>
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-sm text-gray-400 mb-2">
+                            选择模板
+                          </label>
+                          <select
+                            value={binding.templateId || ""}
+                            onChange={(e) =>
+                              updateProjectBindingTemplate(
+                                binding.id,
+                                e.target.value || null,
+                              )
+                            }
+                            className="input-field w-full"
+                          >
+                            <option value="">未绑定模板</option>
+                            {templates.map((template) => (
+                              <option key={template.id} value={template.id}>
+                                {template.name} · {template.model}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {bindingTemplate && (
+                          <div className="p-3 rounded-xl bg-bg-primary border border-border text-sm">
+                            <p className="text-white">{bindingTemplate.name}</p>
+                            <p className="text-gray-400 mt-1">
+                              {bindingTemplate.model}
+                            </p>
+                            <p className="text-gray-500 mt-1">
+                              {bindingTemplate.baseUrl}
+                            </p>
+                          </div>
+                        )}
+                        <div className="flex gap-2 flex-wrap">
+                          <button
+                            onClick={() => applyProjectBinding(binding.id)}
+                            disabled={!binding.templateId || applying}
+                            className="px-4 py-2.5 bg-accent hover:bg-accent-hover rounded-xl text-white text-sm font-medium disabled:opacity-50"
+                          >
+                            应用到项目
+                          </button>
+                          <button
+                            onClick={() => resetProjectPath(binding.id)}
+                            className="px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-sm hover:bg-bg-primary transition-colors"
+                          >
+                            重选目录
+                          </button>
+                          <button
+                            onClick={() => removeProjectBinding(binding.id)}
+                            className="px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-sm hover:bg-bg-primary transition-colors"
+                          >
+                            移除绑定
+                          </button>
+                        </div>
+                        <p className="text-xs text-gray-500">
+                          最近应用时间：
+                          {binding.appliedAt
+                            ? new Date(binding.appliedAt).toLocaleString()
+                            : "尚未应用"}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </section>
         )}
@@ -630,267 +1310,273 @@ function App() {
         <section className="mb-6">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-medium text-gray-500 uppercase tracking-wider">
-              配置方案 ({profiles.length})
+              模板库 ({filteredTemplates.length}/{templates.length})
             </h2>
-            <button
-              onClick={() => setShowAddModal(true)}
-              className="flex items-center gap-2 px-3 py-2 bg-accent hover:bg-accent-hover rounded-lg text-white text-sm font-medium transition-all btn-primary"
-            >
-              <PlusIcon />
-              添加方案
-            </button>
-          </div>
-
-          {profiles.length === 0 ? (
-            <div className="bg-bg-card rounded-2xl p-8 border border-border text-center">
-              <div className="w-14 h-14 mx-auto mb-4 rounded-xl bg-bg-secondary flex items-center justify-center">
-                <KeyIcon />
-              </div>
-              <h3 className="text-lg font-medium text-white mb-2">
-                还没有配置方案
-              </h3>
-              <p className="text-gray-400 mb-6 text-sm">
-                添加你的第一个 Claude 配置方案
-              </p>
+            <div className="flex items-center gap-2">
+              {showTemplateLibrary && (
+                <input
+                  type="text"
+                  value={templateSearch}
+                  onChange={(e) => setTemplateSearch(e.target.value)}
+                  placeholder="搜索模板名/模型/地址"
+                className="input-field w-56"
+                />
+              )}
               <button
-                onClick={() => setShowAddModal(true)}
-                className="inline-flex items-center gap-2 px-5 py-2.5 bg-accent hover:bg-accent-hover rounded-lg text-white font-medium transition-all btn-primary"
+                onClick={openCreateTemplate}
+                className="flex items-center gap-2 px-3 py-2 bg-accent hover:bg-accent-hover rounded-lg text-white text-sm font-medium transition-all btn-primary"
               >
                 <PlusIcon />
-                添加方案
+                新建模板
+              </button>
+              <button
+                onClick={() => setShowTemplateLibrary((prev) => !prev)}
+                className="px-3 py-2 bg-bg-secondary border border-border rounded-lg text-sm hover:bg-bg-primary transition-colors"
+              >
+                {showTemplateLibrary ? "收起模板库" : "展开模板库"}
               </button>
             </div>
-          ) : (
+          </div>
+          {showTemplateLibrary ? (
             <div className="space-y-3">
-              {profiles.map((profile) => (
-                <div
-                  key={profile.id}
-                  className={`bg-bg-card rounded-xl p-4 border card-hover transition-all ${
-                    profile.isActive
-                      ? "border-accent/50"
-                      : "border-border hover:border-gray-600"
-                  }`}
-                >
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-start gap-3 flex-1 min-w-0">
-                      <button
-                        onClick={() => handleSetActive(profile)}
-                        disabled={switching || profile.isActive}
-                        className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-all mt-1 flex-shrink-0 ${
-                          profile.isActive
-                            ? "border-accent bg-accent"
-                            : "border-gray-600 hover:border-accent disabled:opacity-50"
-                        }`}
-                      >
-                        {profile.isActive && (
-                          <div className="w-1.5 h-1.5 rounded-full bg-white" />
-                        )}
-                      </button>
-                      <div className="min-w-0 flex-1">
-                        <h3 className="text-base font-medium text-white truncate">
-                          {profile.name}
+              {templates.length === 0 ? (
+                <div className="bg-bg-card rounded-xl p-6 border border-border text-center text-gray-400 text-sm">
+                  还没有模板，请先新建模板
+                </div>
+              ) : filteredTemplates.length === 0 ? (
+                <div className="bg-bg-card rounded-xl p-6 border border-border text-center text-gray-400 text-sm">
+                  未找到匹配的模板
+                </div>
+              ) : (
+                filteredTemplates.map((template) => (
+                  <div
+                    key={template.id}
+                    className="bg-bg-card rounded-xl p-4 border border-border/80"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <h3 className="text-white font-medium truncate">
+                          {template.name}
                         </h3>
-                        <p className="text-gray-400 text-sm truncate flex items-center gap-1">
-                          <ModelIcon />
-                          {profile.model}
+                        <p className="text-gray-400 text-sm truncate mt-1">
+                          {template.model}
                         </p>
                         <p className="text-gray-500 text-xs truncate mt-1">
-                          {profile.baseUrl}
+                          {template.baseUrl}
                         </p>
-                        {/* Token display */}
-                        <div className="flex items-center gap-2 mt-2 text-gray-500 text-xs font-mono">
-                          {visibleTokens.has(profile.id)
-                            ? profile.authToken
-                            : maskToken(profile.authToken)}
-                          <button
-                            onClick={() => toggleTokenVisibility(profile.id)}
-                            className="p-1 hover:text-white transition-colors"
-                            title={
-                              visibleTokens.has(profile.id)
-                                ? "隐藏 Token"
-                                : "显示 Token"
-                            }
-                          >
-                            {visibleTokens.has(profile.id) ? (
-                              <EyeOffIcon />
-                            ) : (
-                              <EyeIcon />
-                            )}
-                          </button>
-                          <button
-                            onClick={() => copyToken(profile.authToken, profile.id)}
-                            className="p-1 hover:text-white transition-colors"
-                            title="复制 Token"
-                          >
-                            {copied === profile.id ? (
-                              <CheckIcon />
-                            ) : (
-                              <CopyIcon />
-                            )}
-                          </button>
-                        </div>
+                        <p className="text-gray-500 text-xs font-mono mt-1">
+                          {maskToken(template.authToken)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() =>
+                            copyToken(template.authToken, template.id)
+                          }
+                          className="p-2 text-gray-400 hover:text-white hover:bg-bg-secondary rounded-lg transition-colors"
+                          title="复制 Token"
+                        >
+                          {copied === template.id ? <CheckIcon /> : <CopyIcon />}
+                        </button>
+                        <button
+                          onClick={() => openEditTemplate(template)}
+                          className="p-2 text-gray-400 hover:text-white hover:bg-bg-secondary rounded-lg transition-colors"
+                          title="编辑模板"
+                        >
+                          <EditIcon />
+                        </button>
+                        <button
+                          onClick={() => requestDeleteTemplate(template.id)}
+                          className="p-2 text-gray-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
+                          title="删除模板"
+                        >
+                          <TrashIcon />
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 ml-2">
-                      <button
-                        onClick={() => openEditModal(profile)}
-                        className="p-2 text-gray-400 hover:text-white hover:bg-bg-secondary rounded-lg transition-colors"
-                        title="编辑"
-                      >
-                        <EditIcon />
-                      </button>
-                      <button
-                        onClick={() => handleDeleteProfile(profile.id)}
-                        className="p-2 text-gray-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
-                        title="删除"
-                      >
-                        <TrashIcon />
-                      </button>
-                    </div>
                   </div>
-                </div>
-              ))}
+                ))
+              )}
+            </div>
+          ) : (
+            <div className="bg-bg-card rounded-xl p-4 border border-border text-sm text-gray-400">
+              模板库已收起，点击“展开模板库”查看和编辑模板。
             </div>
           )}
         </section>
 
         <footer className="text-center text-gray-500 text-xs">
-          <p>
-            配置数据加密存储，切换后立即写入 ~/.claude/settings.json
-          </p>
+          <p>模板创建后不会自动应用，请按目标手动应用到全局或项目</p>
         </footer>
       </div>
 
-      {/* Add/Edit Modal */}
-      {(showAddModal || editingProfile) && (
+      {showTemplateModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-bg-card rounded-2xl border border-border w-full max-w-md p-5 shadow-card max-h-[90vh] overflow-y-auto">
+          <div className="bg-bg-card rounded-2xl border border-border w-full max-w-md p-5 shadow-card">
             <h2 className="text-xl font-semibold mb-5">
-              {editingProfile ? "编辑配置方案" : "添加新的配置方案"}
+              {editingTemplateId ? "编辑模板" : "新建模板"}
             </h2>
             <div className="space-y-4">
               <div>
                 <label className="block text-sm text-gray-400 mb-2">
-                  方案名称
+                  模板名称
                 </label>
                 <input
                   type="text"
-                  value={formData.name}
+                  value={templateForm.name}
                   onChange={(e) =>
-                    setFormData({ ...formData, name: e.target.value })
+                    setTemplateForm({ ...templateForm, name: e.target.value })
                   }
-                  placeholder="例如：国内 Coding Plan"
+                  placeholder="例如：Claude Sonnet 国内路由"
                   className="input-field w-full"
                 />
               </div>
-
               <div>
                 <label className="block text-sm text-gray-400 mb-2">
                   ANTHROPIC_AUTH_TOKEN
                 </label>
                 <input
                   type="password"
-                  value={formData.authToken}
+                  value={templateForm.authToken}
                   onChange={(e) =>
-                    setFormData({ ...formData, authToken: e.target.value })
+                    setTemplateForm({
+                      ...templateForm,
+                      authToken: e.target.value,
+                    })
                   }
                   placeholder="sk-ant-..."
                   className="input-field w-full font-mono text-sm"
                 />
               </div>
-
               <div>
                 <label className="block text-sm text-gray-400 mb-2">
                   ANTHROPIC_BASE_URL
                 </label>
                 <input
                   type="text"
-                  value={formData.baseUrl}
+                  value={templateForm.baseUrl}
                   onChange={(e) =>
-                    setFormData({ ...formData, baseUrl: e.target.value })
+                    setTemplateForm({
+                      ...templateForm,
+                      baseUrl: e.target.value,
+                    })
                   }
                   placeholder="https://api.anthropic.com"
                   className="input-field w-full"
                 />
-                <p className="text-xs text-gray-500 mt-1">
-                  常用：https://api.anthropic.com 或
-                  https://coding.dashscope.aliyuncs.com/apps/anthropic
-                </p>
               </div>
-
               <div>
                 <label className="block text-sm text-gray-400 mb-2">
                   ANTHROPIC_MODEL
                 </label>
                 <input
                   type="text"
-                  value={formData.model}
+                  value={templateForm.model}
                   onChange={(e) =>
-                    setFormData({ ...formData, model: e.target.value })
+                    setTemplateForm({ ...templateForm, model: e.target.value })
                   }
-                  placeholder="例如：claude-sonnet-4-20250514 或 MiniMax-M2.5"
+                  placeholder="例如：claude-sonnet-4-20250514"
                   className="input-field w-full"
                 />
               </div>
-
-              {/* Test Connection Button */}
-              <button
-                onClick={testConnection}
-                disabled={testingConnection || !formData.authToken || !formData.baseUrl || !formData.model}
-                className="flex items-center justify-center gap-2 w-full px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-sm hover:border-gray-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <WifiIcon />
-                {testingConnection ? "测试中..." : "测试连接"}
-              </button>
-
-              {connectionResult && (
-                <div
-                  className={`p-3 rounded-xl text-sm ${
-                    connectionResult.success
-                      ? "bg-green-500/10 text-green-400"
-                      : "bg-red-500/10 text-red-400"
-                  }`}
-                >
-                  {connectionResult.message}
-                </div>
-              )}
             </div>
-
             <div className="flex gap-3 mt-5">
               <button
                 onClick={() => {
-                  setShowAddModal(false);
-                  setEditingProfile(null);
-                  resetForm();
+                  setShowTemplateModal(false);
+                  setEditingTemplateId(null);
+                  resetTemplateForm();
                 }}
                 className="flex-1 px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-white hover:bg-bg-primary transition-colors"
               >
                 取消
               </button>
               <button
-                onClick={editingProfile ? handleEditProfile : handleAddProfile}
+                onClick={saveTemplate}
                 disabled={
-                  !formData.name ||
-                  !formData.authToken ||
-                  !formData.model ||
-                  !formData.baseUrl
+                  !templateForm.name ||
+                  !templateForm.authToken ||
+                  !templateForm.baseUrl ||
+                  !templateForm.model
                 }
                 className="flex-1 px-4 py-2.5 bg-accent hover:bg-accent-hover rounded-xl text-white font-medium transition-all btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {editingProfile ? "保存" : "添加"}
+                保存模板
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Settings Modal */}
+      {showDeleteTemplateModal && pendingDeleteTemplate && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-bg-card rounded-2xl border border-border w-full max-w-md p-5 shadow-card">
+            <h2 className="text-xl font-semibold mb-4">删除模板</h2>
+            <p className="text-sm text-gray-300 mb-3">
+              模板“{pendingDeleteTemplate.name}”正在被引用。请选择处理方式：
+            </p>
+            <div className="text-xs text-gray-500 mb-4 space-y-1">
+              <p>
+                全局引用：
+                {getTemplateUsage(pendingDeleteTemplate.id).globalUsed
+                  ? "是"
+                  : "否"}
+              </p>
+              <p>
+                项目引用数：{getTemplateUsage(pendingDeleteTemplate.id).projectUsedCount}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-sm text-gray-400 mb-2">
+                  替换为模板
+                </label>
+                <select
+                  value={replacementTemplateId}
+                  onChange={(e) => setReplacementTemplateId(e.target.value)}
+                  className="input-field w-full"
+                >
+                  <option value="">请选择模板</option>
+                  {replacementCandidates.map((template) => (
+                    <option key={template.id} value={template.id}>
+                      {template.name} · {template.model}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex gap-2 mt-5">
+              <button
+                onClick={closeDeleteTemplateModal}
+                className="flex-1 px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-white hover:bg-bg-primary transition-colors"
+              >
+                取消
+              </button>
+              <button
+                onClick={unbindAndDeleteTemplate}
+                className="flex-1 px-4 py-2.5 bg-bg-secondary border border-border rounded-xl text-white hover:bg-bg-primary transition-colors"
+              >
+                解除绑定并删除
+              </button>
+              <button
+                onClick={replaceAndDeleteTemplate}
+                disabled={!replacementTemplateId}
+                className="flex-1 px-4 py-2.5 bg-accent hover:bg-accent-hover rounded-xl text-white font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                替换并删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showSettings && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-bg-card rounded-2xl border border-border w-full max-w-md p-5 shadow-card">
             <h2 className="text-xl font-semibold mb-5">设置</h2>
             <div className="space-y-4">
-              {/* Autostart Toggle */}
               <div className="flex items-center justify-between p-4 bg-bg-secondary rounded-xl">
                 <div>
                   <h3 className="text-white font-medium">开机自动启动</h3>
@@ -912,11 +1598,10 @@ function App() {
                 </button>
               </div>
 
-              {/* Info */}
               <div className="p-4 bg-bg-secondary rounded-xl">
                 <h3 className="text-white font-medium mb-2">数据存储</h3>
                 <p className="text-gray-400 text-sm">
-                  配置数据使用 AES-256-GCM 加密存储在 ~/.config/claude-key-switch/
+                  模板与绑定关系加密存储在 ~/.config/claude-key-switch/
                 </p>
               </div>
             </div>

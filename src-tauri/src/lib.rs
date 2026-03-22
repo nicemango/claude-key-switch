@@ -38,6 +38,11 @@ fn get_claude_settings_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("settings.json"))
 }
 
+#[tauri::command]
+fn get_claude_config_dir() -> Option<String> {
+    dirs::home_dir().map(|h| h.join(".claude").to_string_lossy().to_string())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct CurrentConfig {
     auth_token: Option<String>,
@@ -206,6 +211,13 @@ struct EnvConfig {
     model: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ConfigScope {
+    Global,
+    Project,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 struct ConnectionTestResult {
     success: bool,
@@ -336,9 +348,20 @@ fn test_connection(auth_token: String, base_url: String, model: String) -> Resul
 }
 
 #[tauri::command]
-fn apply_config(auth_token: String, base_url: String, model: String) -> Result<String, String> {
-    let settings_path = get_claude_settings_path()
-        .ok_or_else(|| "Cannot find home directory".to_string())?;
+fn apply_config(auth_token: String, base_url: String, model: String, scope: String, project_path: Option<String>) -> Result<String, String> {
+    let settings_path = if scope == "project" {
+        // For project scope, use user-selected directory or current directory
+        let project_dir = project_path
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| "Cannot determine project directory".to_string())?;
+
+        project_dir.join(".claude").join("settings.json")
+    } else {
+        // Global scope
+        get_claude_settings_path()
+            .ok_or_else(|| "Cannot find home directory".to_string())?
+    };
 
     // Read existing settings or create new
     let settings: serde_json::Value = if settings_path.exists() {
@@ -378,7 +401,8 @@ fn apply_config(auth_token: String, base_url: String, model: String) -> Result<S
     fs::write(&settings_path, json)
         .map_err(|e| format!("Failed to write settings: {}", e))?;
 
-    Ok(format!("Configuration applied to {:?}", settings_path))
+    let scope_label = if scope == "project" { "项目" } else { "全局" };
+    Ok(format!("配置已应用到{} {:?}", scope_label, settings_path))
 }
 
 #[tauri::command]
@@ -505,6 +529,7 @@ pub fn run() {
             load_profiles,
             save_profiles,
             get_current_config,
+            get_claude_config_dir,
             test_connection,
             apply_config,
             get_autostart_enabled,
