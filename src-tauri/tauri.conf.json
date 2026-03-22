@@ -18,13 +18,13 @@
     "windows": [
       {
         "title": "claude-key-switch",
-        "width": 600,
-        "height": 700,
+        "width": 1024,
+        "height": 768,
         "resizable": true,
         "fullscreen": false,
         "center": true,
-        "minWidth": 400,
-        "minHeight": 500,
+        "minWidth": 800,
+        "minHeight": 600,
         "visible": true,
         "decorations": true,
         "skipTaskbar": false
