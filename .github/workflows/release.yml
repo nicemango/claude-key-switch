@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: ""
+          - platform: windows-latest
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: Install Rust
+        uses: dtolnay/rust-action@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Install dependencies (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: |
+          npm ci
+          brew install create-dmg
+
+      - name: Install dependencies (Windows)
+        if: matrix.platform == 'windows-latest'
+        run: npm ci
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "APIShift ${{ github.ref_name }}"
+          releaseBody: |
+            ## 下载说明
+
+            - **macOS**：下载 `.dmg` 安装包，支持 Apple Silicon (M1/M2/M3) 和 Intel
+            - **Windows**：下载 `.exe` 安装包
+
+            详细安装指南请查看 [README](https://github.com/nicemango/claude-key-switch#readme)。
+          releaseDraft: false
+          prerelease: false
